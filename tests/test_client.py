@@ -178,7 +178,8 @@ async def test_base_api_client_disconnect(mocker: pytest_mock.MockFixture) -> No
 
     await client.disconnect()
 
-    mocks.channel.__aexit__.assert_called_once_with(None, None, None)
+    await client.disconnect()
+    mocks.channel.close.assert_awaited_once_with(grace=None)
     assert client.server_url == _DEFAULT_SERVER_URL
     _assert_is_disconnected(client)
 
@@ -199,7 +200,7 @@ async def test_base_api_client_async_context_manager(
         assert client.channel is mocks.channel
         assert client._stub is mocks.stub  # pylint: disable=protected-access
         assert client.is_connected
-        mocks.channel.__aexit__.assert_not_called()
+        mocks.channel.close.assert_not_awaited()
         # If we were previously connected, the client should not reconnect when entering
         # the context manager
         if auto_connect:
@@ -213,8 +214,33 @@ async def test_base_api_client_async_context_manager(
             )
             mocks.create_stub.assert_called_once_with(mocks.channel)
 
-    mocks.channel.__aexit__.assert_called_once_with(None, None, None)
+    mocks.channel.close.assert_awaited_once_with(grace=None)
     assert client.server_url == _DEFAULT_SERVER_URL
+    _assert_is_disconnected(client)
+
+
+async def test_disconnect_override(mocker: pytest_mock.MockFixture) -> None:
+    """Run subclass cleanup for explicit disconnect and exceptional context exit."""
+    calls: list[bool] = []
+
+    class Client(BaseApiClient[object]):
+        """Record each call to the cleanup override."""
+
+        async def disconnect(self) -> None:
+            calls.append(self.is_connected)
+            await super().disconnect()
+
+    channel = mocker.patch("frequenz.client.base.client.parse_grpc_uri").return_value
+    channel.close = mock.AsyncMock()
+    client = Client(_DEFAULT_SERVER_URL, create_stub=lambda _: object())
+    client.connect()
+    await client.disconnect()
+    with pytest.raises(ValueError, match="body failed"):
+        async with client:
+            raise ValueError("body failed")
+
+    assert calls == [True, True]
+    assert channel.close.await_count == 2
     _assert_is_disconnected(client)
 
 
