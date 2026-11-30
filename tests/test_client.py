@@ -145,24 +145,26 @@ def test_base_api_client_connect(
     mocks.parse_grpc_uri.reset_mock()
     mocks.create_stub.reset_mock()
 
-    client.connect(new_server_url)
+    same_url = new_server_url is None or new_server_url == _DEFAULT_SERVER_URL
+    if auto_connect and not same_url:
+        with pytest.raises(RuntimeError, match=r"await disconnect\(\)"):
+            client.connect(new_server_url)
+    else:
+        client.connect(new_server_url)
 
     assert client.channel is mocks.channel
     assert client._stub is mocks.stub  # pylint: disable=protected-access
     assert client.is_connected
 
-    same_url = new_server_url is None or new_server_url == _DEFAULT_SERVER_URL
-
-    if same_url:
+    if auto_connect or same_url:
         assert client.server_url == _DEFAULT_SERVER_URL
     else:
         assert client.server_url == new_server_url
 
-    # If we were previously connected and the URL didn't change, the client should not
-    # reconnect
-    if auto_connect and same_url:
+    if auto_connect:
         mocks.parse_grpc_uri.assert_not_called()
         mocks.create_stub.assert_not_called()
+        mocks.channel.close.assert_not_awaited()
     else:
         mocks.parse_grpc_uri.assert_called_once_with(
             client.server_url,
@@ -170,6 +172,69 @@ def test_base_api_client_connect(
             defaults=ChannelOptions(),
         )
         mocks.create_stub.assert_called_once_with(mocks.channel)
+
+
+@pytest.mark.parametrize("credential", ["auth_key", "sign_secret"])
+@pytest.mark.parametrize("new_value", ["new", None])
+def test_connect_rejects_credential_changes(
+    credential: str, new_value: str | None, mocker: pytest_mock.MockFixture
+) -> None:
+    """Keep the current connection and credentials after a rejected change."""
+    client, mocks = create_client_with_mocks(
+        mocker, auth_key="original", sign_secret="original"
+    )
+
+    with pytest.raises(RuntimeError, match=r"await disconnect\(\)"):
+        client.connect(**{credential: new_value})
+
+    client.connect(auth_key="original", sign_secret="original")
+    client.connect()
+    assert client.channel is mocks.channel
+    mocks.channel.close.assert_not_awaited()
+    assert mocks.parse_grpc_uri.call_count == 1
+    assert mocks.create_stub.call_count == 1
+
+
+async def test_connect_applies_new_settings_after_disconnect(
+    mocker: pytest_mock.MockFixture,
+) -> None:
+    """Create a new channel with new settings after closing the previous one."""
+    client, mocks = create_client_with_mocks(
+        mocker, auth_key="original", sign_secret="original"
+    )
+    next_channel = mock.MagicMock(spec=grpc.aio.Channel)
+    mocks.parse_grpc_uri.return_value = next_channel
+
+    await client.disconnect()
+    client.connect("grpc://localhost:50051", auth_key=None, sign_secret=None)
+
+    mocks.channel.close.assert_awaited_once_with(grace=None)
+    assert client.server_url == "grpc://localhost:50051"
+    assert client.channel is next_channel
+    mocks.parse_grpc_uri.assert_called_with(
+        client.server_url, [], defaults=ChannelOptions()
+    )
+    mocks.create_stub.assert_called_with(next_channel)
+
+
+@pytest.mark.parametrize("fail_at", ["parse_grpc_uri", "create_stub"])
+def test_connect_keeps_settings_after_failure(
+    fail_at: str, mocker: pytest_mock.MockFixture
+) -> None:
+    """Retain the last settings if the new channel or stub cannot be created."""
+    client, mocks = create_client_with_mocks(mocker, auto_connect=False)
+    failing_mock = getattr(mocks, fail_at)
+    failing_mock.side_effect = ValueError("cannot connect")
+
+    with pytest.raises(ValueError, match="cannot connect"):
+        client.connect("grpc://localhost:50051", auth_key="new", sign_secret="new")
+
+    _assert_is_disconnected(client)
+    failing_mock.side_effect = None
+    client.connect()
+    mocks.parse_grpc_uri.assert_called_with(
+        _DEFAULT_SERVER_URL, [], defaults=ChannelOptions()
+    )
 
 
 async def test_base_api_client_disconnect(mocker: pytest_mock.MockFixture) -> None:
