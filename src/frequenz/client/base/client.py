@@ -238,51 +238,63 @@ class BaseApiClient(abc.ABC, Generic[StubT]):
         auth_key: str | None | EllipsisType = ...,
         sign_secret: str | None | EllipsisType = ...,
     ) -> None:
-        """Connect to the server, possibly using a new URL.
+        """Connect to the server with the given settings.
 
-        If the client is already connected and the URL is the same as the previous URL,
-        this method does nothing. If you want to force a reconnection, you can call
-        [disconnect()][frequenz.client.base.client.BaseApiClient.disconnect] first.
+        If the client is already connected with the requested settings, this method
+        does nothing. To change the settings, await
+        [`disconnect()`][frequenz.client.base.client.BaseApiClient.disconnect] first.
 
         Args:
             server_url: The URL of the server to connect to. If not provided, the
                 previously used URL is used.
-            auth_key: The API key to use when connecting to the service. If an Ellipsis
-                is provided, the previously used auth_key is used.
-            sign_secret: The secret to use when creating message HMAC. If an Ellipsis is
-                provided,
+            auth_key: The API key to use. Omit to keep the current key or pass `None`
+                to clear it.
+            sign_secret: The secret to use when signing messages. Omit to keep the
+                current secret or pass `None` to clear it.
+
+        Raises:
+            RuntimeError: If the client is already connected and the URL, API key, or
+                signing secret would change.
+            ValueError: If the server URL cannot be used to create a channel.
         """
-        reconnect = False
-        if server_url is not None and server_url != self._server_url:  # URL changed
-            self._server_url = server_url
-            reconnect = True
-        if auth_key is not ... and auth_key != self._auth_key:
-            self._auth_key = auth_key
-            reconnect = True
-        if sign_secret is not ... and sign_secret != self._sign_secret:
-            self._sign_secret = sign_secret
-            reconnect = True
-        if self.is_connected and not reconnect:  # Desired connection already exists
+        new_server_url = self._server_url if server_url is None else server_url
+        new_auth_key = self._auth_key if auth_key is ... else auth_key
+        new_sign_secret = self._sign_secret if sign_secret is ... else sign_secret
+
+        if self.is_connected:
+            if (new_server_url, new_auth_key, new_sign_secret) != (
+                self._server_url,
+                self._auth_key,
+                self._sign_secret,
+            ):
+                raise RuntimeError(
+                    "Call and await disconnect() before changing connection settings."
+                )
             return
 
         interceptors: list[ClientInterceptor] = []
-        if self._auth_key is not None:
+        if new_auth_key is not None:
             interceptors += [
-                AuthenticationInterceptorUnaryUnary(self._auth_key),  # type: ignore [list-item]
-                AuthenticationInterceptorUnaryStream(self._auth_key),  # type: ignore [list-item]
+                AuthenticationInterceptorUnaryUnary(new_auth_key),  # type: ignore [list-item]
+                AuthenticationInterceptorUnaryStream(new_auth_key),  # type: ignore [list-item]
             ]
-        if self._sign_secret is not None:
+        if new_sign_secret is not None:
             interceptors += [
-                SigningInterceptorUnaryUnary(self._sign_secret),  # type: ignore [list-item]
-                SigningInterceptorUnaryStream(self._sign_secret),  # type: ignore [list-item]
+                SigningInterceptorUnaryUnary(new_sign_secret),  # type: ignore [list-item]
+                SigningInterceptorUnaryStream(new_sign_secret),  # type: ignore [list-item]
             ]
 
-        self._channel = parse_grpc_uri(
-            self._server_url,
+        channel = parse_grpc_uri(
+            new_server_url,
             interceptors,
             defaults=self._channel_defaults,
         )
-        self._stub = self._create_stub(self._channel)
+        stub = self._create_stub(channel)
+        self._server_url = new_server_url
+        self._auth_key = new_auth_key
+        self._sign_secret = new_sign_secret
+        self._channel = channel
+        self._stub = stub
 
     async def disconnect(self) -> None:
         """Disconnect from the server.
